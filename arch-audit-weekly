@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# License: GPL-3.0-or-later. https://github.com/onlybacon/arch-audit-weekly
+# arch-audit-weekly — email ONLY when a vulnerable package is worth acting on:
+#   1. an update that fixes it is available (arch-audit -u), or
+#   2. it is rated High or Critical, or
+#   3. one of its CVEs is in CISA's Known Exploited Vulnerabilities (KEV) catalog
+#      (actively exploited in the wild — any severity).
+# Packages you've verified as stale tracker entries can be ignored; the ignore
+# lifts automatically if the package picks up a CVE that wasn't there when you ignored it.
+#
+# Usage:
+#   arch-audit-weekly                 normal run (what the timer does)
+#   arch-audit-weekly --dry-run       show what would be emailed, send nothing
+#   arch-audit-weekly --ignore PKG..  mark PKG's current CVEs as checked/stale (needs sudo)
+#   arch-audit-weekly --unignore PKG  remove PKG from the ignore list
+#   arch-audit-weekly --list-ignored
+#   FORCE_EMAIL=1 arch-audit-weekly   also email when nothing qualifies (mail test)
+#
+# Settings: /etc/arch-audit-weekly/arch-audit-weekly.conf (EMAIL="you@example.com")
+
+EMAIL=""
+HOST="$(cat /etc/hostname 2>/dev/null || hostname)"
+CONF_DIR="/etc/arch-audit-weekly"
+# shellcheck source=/dev/null
+[ -r "$CONF_DIR/arch-audit-weekly.conf" ] && . "$CONF_DIR/arch-audit-weekly.conf"
+IGNORE="$CONF_DIR/ignore"                       # lines: pkg CVE-a,CVE-b,...
+CACHE_DIR="/var/cache/arch-audit-weekly"
+KEV_URL="https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+KEV_JSON="$CACHE_DIR/kev.json"
+KEV_MAX_AGE_DAYS=30                             # use a cached copy up to this old if download fails
+AUDIT_TRIES="${AUDIT_TRIES:-3}"                 # attempts per network fetch (rides out VPN reconnects)
+AUDIT_WAIT="${AUDIT_WAIT:-120}"                 # seconds between attempts
+NET_ERR_RE='failed to fetch|Failed to send request|error sending request|timed out|dns error|Connection refused|Network is unreachable'
+
+DRY=0
+case "${1:-}" in
+  --dry-run) DRY=1 ;;
+  --list-ignored) cat "$IGNORE" 2>/dev/null || echo "(none)"; exit 0 ;;
+  --ignore|--unignore)
+    mode="$1"; shift
+    [ $# -gt 0 ] || { echo "usage: $0 $mode PKG [PKG...]"; exit 2; }
+    [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+    mkdir -p "$CONF_DIR"; touch "$IGNORE"
+    cur="$(arch-audit -f '%n|%c' 2>/dev/null)"
+    for p in "$@"; do
+      sed -i "/^$(printf '%s' "$p" | sed 's/[.[\*^$/]/\\&/g') /d" "$IGNORE"
+      if [ "$mode" = --ignore ]; then
+        cves="$(printf '%s\n' "$cur" | awk -F'|' -v p="$p" '$1==p{print $2}')"
+        if [ -z "$cves" ]; then echo "$p: not in arch-audit output, skipped"; continue; fi
+        echo "$p $cves" >> "$IGNORE"; echo "ignored $p ($cves)"
+      else
+        echo "unignored $p"
+      fi
+    done
+    exit 0 ;;
+  "") ;;
+  *) echo "unknown option: $1 (see header of $0)"; exit 2 ;;
+esac
+
+send() {
+  if [ "$DRY" = 1 ]; then echo "----- would send: $1 -----"; cat; return 0; fi
+  [ -n "$EMAIL" ] || { echo "no EMAIL set in $CONF_DIR/arch-audit-weekly.conf"; exit 1; }
+  mail -s "$1" "$EMAIL" || { echo "mail failed"; exit 1; }
+  echo "sent: $1"
+}
+
+# Run arch-audit, retrying only on network errors (e.g. VPN tunnel renegotiating).
+# Prints arch-audit's output; returns its exit code, or 75 if the network never came back.
+audit() {
+  local i out rc
+  for ((i=1; i<=AUDIT_TRIES; i++)); do
+    out="$(arch-audit "$@" 2>&1)"; rc=$?
+    if ! grep -qiE "$NET_ERR_RE" <<<"$out"; then printf '%s\n' "$out"; return $rc; fi
+    if [ "$i" -lt "$AUDIT_TRIES" ]; then
+      echo "arch-audit: network error (try $i/$AUDIT_TRIES), retrying in ${AUDIT_WAIT}s" >&2
+      sleep "$AUDIT_WAIT"
+    fi
+  done
+  printf '%s\n' "$out"; return 75
+}
+
+# ---- arch-audit data -------------------------------------------------------
+raw="$(audit)"; rc=$?
+lines="$(printf '%s\n' "$raw" | grep ' is affected by ' || true)"
+if [ $rc -ne 0 ] && [ -z "$lines" ]; then
+  echo "$raw"
+  [ $rc -eq 75 ] && raw="Gave up after $AUDIT_TRIES attempts ${AUDIT_WAIT}s apart (network/VPN down?).
+
+$raw"
+  printf 'arch-audit could not complete on %s:\n\n%s\n' "$HOST" "$raw" \
+    | send "arch-audit: ERROR on $HOST"
+  exit 1
+fi
+audit_note=""
+cvemap="$(audit -f '%n|%c')"  || { [ $? -eq 75 ] && { cvemap=""; audit_note="WARNING: CVE list fetch failed — CVE/KEV matching incomplete this week."; }; }   # pkg|CVE-1,CVE-2
+fixable="$(audit -u -f '%n')" || { [ $? -eq 75 ] && { fixable=""; audit_note+="${audit_note:+ }WARNING: update-available check failed this week."; }; }   # pkg names with an update available
+
+# ---- KEV catalog ------------------------------------------------------------
+kev_note=""
+mkdir -p "$CACHE_DIR" 2>/dev/null
+if curl -fsSL --max-time 60 --retry "$((AUDIT_TRIES-1))" --retry-delay "$AUDIT_WAIT" --retry-connrefused -o "$KEV_JSON.tmp" "$KEV_URL" \
+   && jq -e '.vulnerabilities | length > 0' "$KEV_JSON.tmp" >/dev/null 2>&1; then
+  mv -f "$KEV_JSON.tmp" "$KEV_JSON"
+else
+  rm -f "$KEV_JSON.tmp"
+  if [ -s "$KEV_JSON" ] && [ -n "$(find "$KEV_JSON" -mtime -"$KEV_MAX_AGE_DAYS")" ]; then
+    kev_note="Note: KEV download failed; used cached copy from $(date -r "$KEV_JSON" '+%F')."
+  else
+    kev_note="WARNING: KEV catalog unavailable — KEV check skipped this week."
+  fi
+fi
+kev_ids="$( [ -s "$KEV_JSON" ] && jq -r '.vulnerabilities[].cveID' "$KEV_JSON" 2>/dev/null )"
+kev_date="$( [ -s "$KEV_JSON" ] && jq -r '.dateReleased // .catalogVersion // empty' "$KEV_JSON" 2>/dev/null )"
+
+# ---- decide -----------------------------------------------------------------
+alerts=""; quiet=0; ignored_n=0
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  pkg="${line%% is affected by *}"
+  sev="$(printf '%s' "$line" | grep -oE '(Critical|High|Medium|Low|Unknown) risk' | cut -d' ' -f1)"
+  cves="$(printf '%s\n' "$cvemap" | awk -F'|' -v p="$pkg" '$1==p{print $2}')"
+
+  # ignore list: skip only if every current CVE was already present when ignored
+  ign="$(awk -v p="$pkg" '$1==p{print $2}' "$IGNORE" 2>/dev/null)"
+  if [ -n "$ign" ]; then
+    new="$(comm -23 <(tr ',' '\n' <<<"$cves" | grep . | sort -u) <(tr ',' '\n' <<<"$ign" | sort -u))"
+    if [ -z "$new" ]; then ignored_n=$((ignored_n+1)); continue; fi
+    cves="$(paste -sd, <<<"$new")"; line="$line  [NEW since ignored: $cves]"
+  fi
+
+  reasons=()
+  grep -qxF "$pkg" <<<"$fixable" && reasons+=("FIX AVAILABLE")
+  case "$sev" in Critical|High) reasons+=("$sev severity") ;; esac
+  kev_hit=""
+  if [ -n "$kev_ids" ] && [ -n "$cves" ]; then
+    kev_hit="$(tr ',' '\n' <<<"$cves" | grep -xF -f <(printf '%s\n' "$kev_ids") | paste -sd, -)"
+    [ -n "$kev_hit" ] && reasons+=("ACTIVELY EXPLOITED (CISA KEV: $kev_hit)")
+  fi
+
+  if [ ${#reasons[@]} -gt 0 ]; then
+    r="$(printf '%s; ' "${reasons[@]}")"; r="${r%; }"
+    alerts+="* $pkg — $r"$'\n'"    $line"$'\n'
+    [ -n "$cves" ] && alerts+="    CVEs: $cves"$'\n'
+    alerts+="    https://security.archlinux.org/package/$pkg"$'\n\n'
+  else
+    quiet=$((quiet+1))
+  fi
+done <<<"$lines"
+
+summary="$(printf '%s qualifying, %s below threshold (Medium/Low, not in KEV), %s ignored as checked.' \
+  "$(grep -c '^\* ' <<<"$alerts")" "$quiet" "$ignored_n")"
+echo "$summary"; [ -n "$kev_note" ] && echo "$kev_note"; [ -n "$audit_note" ] && echo "$audit_note"
+
+if [ -z "$alerts" ]; then
+  if [ "${FORCE_EMAIL:-0}" = 1 ] || [ "$DRY" = 1 ]; then
+    printf 'Nothing worth acting on for %s this week.\n%s\n%s\n%s\n' "$HOST" "$summary" "$kev_note" "$audit_note" \
+      | send "arch-audit: nothing to act on — $HOST"
+  fi
+  exit 0
+fi
+
+n="$(grep -c '^\* ' <<<"$alerts")"
+{
+  printf 'arch-audit report for %s — %s\n\n' "$HOST" "$(date '+%F %H:%M')"
+  printf '%s\n' "$summary"
+  [ -n "$kev_date" ] && printf 'CISA KEV catalog: %s\n' "$kev_date"
+  [ -n "$kev_note" ] && printf '%s\n' "$kev_note"
+  [ -n "$audit_note" ] && printf '%s\n' "$audit_note"
+  printf '\n%s' "$alerts"
+  grep -q 'FIX AVAILABLE' <<<"$alerts" && printf 'To fix: sudo pacman -Syu\n'
+  printf 'If an entry is a stale tracker record you have verified: sudo arch-audit-weekly --ignore <pkg>\n'
+} | send "arch-audit: $n package(s) need attention — $HOST"
